@@ -1,1 +1,82 @@
-# project04
+# Project #3: S3 Static Website Hosting with CloudFront, OAC & GitHub Actions CI/CD
+
+## 1. Project Overview
+* **Objective:** Replace a traditional EC2 + Nginx setup with a serverless, globally distributed, and cost-effective static hosting architecture automated via CI/CD.
+* **Key Takeaway:** Keep the S3 bucket 100% private ("Block all public access" ON) and force all user traffic through **CloudFront + Origin Access Control (OAC)** for edge caching and free HTTPS.
+
+### Architecture Diagram
+```text
+[ Laptop: git push ]
+        │
+        ▼
+[ GitHub Actions ] ──(aws s3 sync + CloudFront invalidation)──► [ Private S3 Bucket ]
+                                                                          ▲
+[ User Browser ] ──(HTTPS)──► [ CloudFront CDN (Edge Cache) ] ──(OAC)─────┘
+```
+
+---
+
+## 2. Action Checklist (Step-by-Step Build)
+
+### Step 1: Private S3 Bucket & CloudFront Distribution
+- [x] **Private S3 Bucket:** Created bucket with **Block all public access ENABLED** (left S3 *Static website hosting* disabled).
+- [x] **Initial Upload:** Uploaded `index.html` to bucket root and verified direct S3 Object URL returns `AccessDenied`.
+- [x] **CloudFront Distribution:** Created distribution pointing to S3 bucket origin.
+- [x] **Origin Access Control (OAC):** Enabled OAC so only CloudFront can read from S3.
+- [x] **HTTPS & Root Object:** Set Viewer protocol policy to *Redirect HTTP to HTTPS* and Default root object to `index.html`.
+- [x] **Bucket Policy:** Copied the generated CloudFront policy and pasted it into S3 *Permissions → Bucket policy*.
+- [x] **Verify:** Loaded `https://dkjwgllkzkp1c.cloudfront.net/` over HTTPS.
+
+### Step 2: Least-Privilege IAM & GitHub Actions CI/CD
+- [x] **IAM Policy (`p3-github-actions-s3-cf`):** Created JSON policy granting only:
+  - `s3:PutObject`, `s3:GetObject`, `s3:DeleteObject` (scoped to `arn:aws:s3:::<BUCKET-NAME>/*`)
+  - `s3:ListBucket` (scoped to `arn:aws:s3:::<BUCKET-NAME>`)
+  - `cloudfront:CreateInvalidation` (scoped to `arn:aws:cloudfront::<ACCOUNT-ID>:distribution/<DISTRIBUTION-ID>`)
+- [x] **IAM User (`github-actions-p3`):** Created user, attached custom policy, and generated Access Keys.
+- [x] **GitHub Secrets:** Configured `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_REGION`, `S3_BUCKET_NAME`, and `CLOUDFRONT_DISTRIBUTION_ID`.
+- [x] **Workflow File (`.github/workflows/deploy-s3.yml`):** Automated `aws s3 sync --delete` followed by `aws cloudfront create-invalidation --paths "/*"` on push to `main`.
+
+---
+
+## 3. Core Concepts & Commands Learned
+
+### Key CI/CD Commands
+* **Sync local repo to S3 (removing deleted files):**
+  ```bash
+  aws s3 sync . s3://\$S3_BUCKET_NAME --exclude ".git/*" --exclude ".github/*" --delete
+  ```
+* **Purge CloudFront Edge Cache immediately:**
+  ```bash
+  aws cloudfront create-invalidation --distribution-id \$CLOUDFRONT_DISTRIBUTION_ID --paths "/*"
+  ```
+
+### Why OAC Beats S3 Static Website Hosting
+
+| Feature | S3 Static Website Hosting | S3 Private Bucket + CloudFront OAC (**Used**) |
+| :--- | :--- | :--- |
+| **Bucket Access** | Bucket must be **public**. | Bucket stays **100% private**. |
+| **HTTPS / TLS** | HTTP only (no native SSL). | Free HTTPS out of the box via CloudFront. |
+| **Bypass Protection** | Users can bypass CDN and hit S3 directly. | Cryptographically locked; only CloudFront can read S3 objects. |
+
+---
+
+## 4. Challenges Faced & Troubleshooting Log
+
+1. **Challenge: `AccessDenied` / XML Error When Opening the Root CloudFront URL**
+   * **Root Cause:** Forgot to set the **Default root object** (`index.html`) in the CloudFront distribution settings. Without it, CloudFront requests `/` from S3 instead of `/index.html`, and S3 denies directory listing.
+   * **Resolution:** Edited CloudFront Distribution → *General → Settings → Default root object* → entered `index.html`.
+2. **Challenge: GitHub Actions Pipeline Failed with `AccessDenied` During Deploy**
+   * **Root Cause:** Missed attaching the custom least-privilege IAM policy (`p3-github-actions-s3-cf`) to the `github-actions-p3` IAM user (or had resource ARN mismatches between bucket-level `ListBucket` and object-level `/*` actions).
+   * **Resolution:** Attached `p3-github-actions-s3-cf` to the IAM user and verified both the bucket ARN and `bucket/*` ARN were included in the policy statement.
+
+---
+
+## 5. Interview Q&A Quick Reference
+
+* **Q1: Why does CloudFront still show an old page after S3 is updated, and what are two fixes?**
+  * **Why:** CloudFront caches objects at global edge locations (default TTL is 24 hours) and does not automatically poll S3 for changes.
+  * **Fix 1 (Immediate):** Trigger a **CloudFront Invalidation** (`/*` or `/index.html`) in CI/CD via `aws cloudfront create-invalidation`.
+  * **Fix 2 (Architectural):** Use **versioned filenames** (content hashing like `app.a1b2c3.js`) for assets and set a short `Cache-Control` header (`max-age=0, must-revalidate`) on `index.html`.
+
+* **Q2: What is the main security benefit of keeping S3 private with OAC instead of S3 Static Website Hosting?**
+  * **Answer:** It eliminates direct public access to S3, prevents users/attackers from bypassing CloudFront (and any WAF/rate-limiting rules attached to it), and enforces end-to-end HTTPS—whereas S3 Website endpoints are public and HTTP-only.
